@@ -106,6 +106,14 @@ details.group[open]>summary::before{content:"▾"}
 .fav[aria-pressed=true]{background:var(--stub-soft);border-color:var(--stub);font-weight:700}
 #prov.collapsed .chip.extra[aria-pressed="false"]{display:none}
 .favbox{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:10px 18px}
+.histhead{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap}
+.hrow{display:flex;align-items:stretch;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.hrow .use{flex:1;min-width:0;background:transparent;border:0;color:var(--ink);text-align:left;padding:10px 12px;display:flex;flex-direction:column;gap:2px;overflow-wrap:anywhere}
+.hrow .use:hover b{color:var(--accent)}
+.hrow .use span{font-size:.85rem;color:var(--muted)}
+.hrow .x{border:0;border-left:1px solid var(--line);border-radius:0;min-width:44px}
+.hrow button:focus-visible{outline-offset:-2px}
+#histClear.sure{border-color:var(--warn);color:var(--warn);font-weight:700}
 @media (prefers-reduced-motion:no-preference){.ticket{animation:in .3s ease both}@keyframes in{from{opacity:.4;transform:translateY(4px)}to{opacity:1;transform:none}}}
 .empty{color:var(--muted);margin:0;padding:18px;border:1px dashed var(--line);border-radius:12px;text-align:center}
 .err a{color:var(--accent);font-weight:700}
@@ -200,6 +208,17 @@ details.group[open]>summary::before{content:"▾"}
     </div>
     <button type="submit" class="go" id="go">Veranstaltungen finden</button>
   </form>
+
+  <details class="group favbox" id="histBox">
+    <summary><h3>Suchverlauf <span id="histCount"></span></h3></summary>
+    <div class="gbody">
+      <div class="histhead">
+        <p class="hint" id="histNote" role="status">Suchverlauf wird geladen …</p>
+        <button type="button" class="ghost small" id="histClear" hidden>Verlauf löschen</button>
+      </div>
+      <div class="gbody" id="histList"></div>
+    </div>
+  </details>
 
   <details class="group favbox" id="favBox" hidden>
     <summary><h3>Gemerkt <span id="favCount"></span></h3></summary>
@@ -405,7 +424,7 @@ details.group[open]>summary::before{content:"▾"}
     const box = $("sugBox"), lbl = $("sugLbl"), sug = $("sug");
     const art = arts.length ? arts.join(", ") : "Kultur allgemein";
     box.hidden = false; sug.replaceChildren();
-    if (!sample) { lbl.textContent = "Vorschläge gibt es nur, wenn der Kulturfinder in Claude geöffnet ist."; return; }
+    if (!(await getSample())) { lbl.textContent = "Vorschläge gibt es nur, wenn der Kulturfinder in Claude geöffnet ist."; return; }
     if (sugCtl) sugCtl.abort();
     const ctl = sugCtl = new AbortController();
     const place = coords ? `der Umgebung der Koordinaten ${coords.lat}, ${coords.lon}` : (ort.value.trim() || "München");
@@ -678,7 +697,7 @@ details.group[open]>summary::before{content:"▾"}
     const note = el("p", "hint"); note.hidden = true;
     box.append(btn, note);
     btn.addEventListener("click", async () => {
-      if (!sample) { note.hidden = false; note.textContent = "Claude ist in dieser Ansicht nicht erreichbar."; return; }
+      if (!(await getSample())) { note.hidden = false; note.textContent = "Claude ist in dieser Ansicht nicht erreichbar."; return; }
       btn.disabled = true; note.hidden = false;
       note.textContent = "Claude sucht weitere Tipps … das dauert bis zu einer Minute.";
       const shown = sec._items.map(i => String(i.titel || "")).filter(Boolean);
@@ -713,10 +732,158 @@ details.group[open]>summary::before{content:"▾"}
   artGroup.sync(); provGroup.sync();
   renderFavs();
 
+  // Search history: inside Claude stored with the viewer's account (private, same on every device),
+  // on the public page kept in this browser
+  const HIST_MAX = 50;
+  const histNote = $("histNote"), histClear = $("histClear"), histList = $("histList");
+  const HIST_HELP = "Antippen übernimmt die Suche ins Formular. Auf allen Geräten sichtbar, auf denen du bei Claude angemeldet bist.";
+  const HIST_HELP_LOCAL = "Antippen übernimmt die Suche ins Formular. Der Verlauf ist nur in diesem Browser gespeichert, nicht auf deinen anderen Geräten.";
+  let searches = [], histLoaded = false, histLocal = false;
+  const histReady = (async () => {
+    try {
+      const [db, user] = await Promise.all([window.claude?.use?.("db"), window.claude?.use?.("user")]);
+      const uid = user ? await user.id() : null;
+      return db && uid ? db.doc(`data/users/${uid}/kulturfinder`).collection("suchen") : null;
+    } catch(e) { return null; }
+  })();
+  const isIso = s => /^\d{4}-\d\d-\d\d$/.test(String(s || ""));
+  function cleanEntry(id, d){
+    if (!d || typeof d.place !== "string" || !isIso(d.iso)) return null;
+    const c = d.coords;
+    return {
+      id, place: d.place, iso: d.iso, isoBis: isIso(d.isoBis) && d.isoBis > d.iso ? d.isoBis : d.iso,
+      coords: c && c.lat != null && c.lon != null ? { lat: String(c.lat), lon: String(c.lon) } : null,
+      radius: String(d.radius ?? "25"), wo: ["drinnen", "draussen"].includes(d.wo) ? d.wo : "egal",
+      arten: Array.isArray(d.arten) ? d.arten.map(String) : [], ts: Number(d.ts) || 0
+    };
+  }
+  // The same search gets the same id, so repeating it moves it up instead of listing it twice
+  function histId(q){
+    const s = JSON.stringify([q.coords ? [q.coords.lat, q.coords.lon] : q.place.toLowerCase(), q.iso, q.isoBis, q.radius, q.wo, q.arten]);
+    let a = 0xdeadbeef, b = 0x41c6ce57;
+    for (let i = 0; i < s.length; i++) {
+      a = Math.imul(a ^ s.charCodeAt(i), 2654435761);
+      b = Math.imul(b ^ s.charCodeAt(i), 1597334677);
+    }
+    return "s" + (a >>> 0).toString(36) + "-" + (b >>> 0).toString(36);
+  }
+  function renderHistory(){
+    histList.replaceChildren();
+    searches.slice(0, HIST_MAX).forEach(q => {
+      const row = el("div", "hrow");
+      const use = el("button", "use"); use.type = "button";
+      const title = q.coords ? "Mein Standort" : q.place;
+      use.append(
+        el("b", null, title + (q.radius !== "0" ? ` · bis ${q.radius} km` : "")),
+        el("span", null, [
+          q.isoBis !== q.iso ? `${fmtShort(q.iso)} – ${fmtShort(q.isoBis)}` : fmtShort(q.iso),
+          q.arten.length ? q.arten.join(", ") : "Arten von Claude gewählt",
+          q.wo === "drinnen" ? "Drinnen" : q.wo === "draussen" ? "Draußen" : ""
+        ].filter(Boolean).join(" · "))
+      );
+      use.addEventListener("click", () => applySearch(q));
+      const x = el("button", "x", "×"); x.type = "button";
+      x.setAttribute("aria-label", `Suche ${title}, ${fmtShort(q.iso)} löschen`);
+      x.addEventListener("click", () => removeSearch(q.id));
+      row.append(use, x); histList.append(row);
+    });
+    const n = Math.min(searches.length, HIST_MAX);
+    $("histCount").textContent = !n ? "" : n === 1 ? "1 Suche" : n + " Suchen";
+    histClear.hidden = !n;
+    if (!n) disarmClear();
+    if (histLoaded) histNote.textContent = n ? (histLocal ? HIST_HELP_LOCAL : HIST_HELP) : "Noch keine Suchen gespeichert.";
+  }
+  function applySearch(q){
+    coords = q.coords; locReq++;
+    ort.value = q.coords ? `Mein Standort (${q.coords.lat}, ${q.coords.lon})` : q.place;
+    markRecent();
+    if ([...$("radius").options].some(o => o.value === q.radius)) $("radius").value = q.radius;
+    $("radius").dispatchEvent(new Event("change"));
+    // A day that has passed moves to today, a range keeps its length
+    const past = q.iso < today;
+    const day = s => new Date(s + "T12:00:00");
+    let von = q.iso, bis = q.isoBis;
+    if (past) {
+      const d = day(today); d.setDate(d.getDate() + Math.round((day(q.isoBis) - day(q.iso)) / 864e5));
+      von = today; bis = isoOf(d);
+    }
+    datum.value = von;
+    spanneBox.checked = bis !== von;
+    datumBis.value = bis !== von ? bis : "";
+    spanneBox.dispatchEvent(new Event("change"));
+    $("wo").querySelector(`[data-v="${q.wo}"]`).click();
+    $("art").querySelectorAll(".chip").forEach(c => c.setAttribute("aria-pressed", String(q.arten.includes(c.textContent))));
+    artGroup.sync();
+    hint(past ? "Suche übernommen. Der Termin war schon vorbei, das Datum steht jetzt auf heute." : "Suche übernommen.");
+    $("form").scrollIntoView({ block: "start" });
+    $("go").focus({ preventScroll: true });
+  }
+  function setLocal(list){
+    searches = list.sort((a, b) => b.ts - a.ts).slice(0, HIST_MAX);
+    store.set("kf-hist", JSON.stringify(searches));
+    renderHistory();
+  }
+  async function saveSearch(q){
+    const col = await histReady;
+    if (!col) { const id = histId(q); setLocal([{ ...q, id, ts: Date.now() }, ...searches.filter(s => s.id !== id)]); return; }
+    try {
+      await col.doc(histId(q)).set({ ...q, ts: Date.now() });
+      for (const old of searches.slice(HIST_MAX)) await col.doc(old.id).delete();
+    } catch(e) { histNote.textContent = "Diese Suche konnte nicht im Verlauf gespeichert werden."; }
+  }
+  async function removeSearch(id){
+    const col = await histReady;
+    if (!col) { setLocal(searches.filter(s => s.id !== id)); return; }
+    try { await col.doc(id).delete(); }
+    catch(e) { histNote.textContent = "Löschen hat nicht geklappt. Versuch es noch einmal."; }
+  }
+  // "Verlauf löschen" needs a second tap, because it cannot be undone
+  let clearTimer = 0;
+  function disarmClear(){
+    clearTimeout(clearTimer); histClear.classList.remove("sure"); histClear.textContent = "Verlauf löschen";
+  }
+  histClear.addEventListener("click", async () => {
+    if (!histClear.classList.contains("sure")) {
+      histClear.classList.add("sure"); histClear.textContent = "Wirklich alles löschen?";
+      clearTimer = setTimeout(disarmClear, 5000);
+      return;
+    }
+    disarmClear();
+    const col = await histReady;
+    if (!col) { setLocal([]); return; }
+    histClear.disabled = true;
+    try {
+      const all = await col.get();
+      for (const d of all.docs) await col.doc(d.id).delete();
+    } catch(e) { histNote.textContent = "Der Verlauf konnte nicht ganz gelöscht werden. Versuch es noch einmal."; }
+    finally { histClear.disabled = false; }
+  });
+  histReady.then(col => {
+    if (!col) {
+      let saved = [];
+      try { saved = JSON.parse(store.get("kf-hist") || "[]"); } catch(e){}
+      histLocal = histLoaded = true;
+      searches = (Array.isArray(saved) ? saved : []).map(d => cleanEntry(d && String(d.id), d)).filter(Boolean);
+      renderHistory();
+      return;
+    }
+    const slow = setTimeout(() => { histNote.textContent = "Der Suchverlauf ist gerade nicht erreichbar oder nicht aktuell."; }, 10000);
+    col.orderBy("ts", "desc").onSnapshot(snap => {
+      searches = snap.docs.map(d => cleanEntry(d.id, d.data())).filter(Boolean);
+      if (!snap.metadata.fromCache) { clearTimeout(slow); histLoaded = true; }
+      renderHistory();
+    }, () => { clearTimeout(slow); histNote.textContent = "Der Suchverlauf ist gerade nicht erreichbar. Öffne den Kulturfinder neu."; });
+  });
+
   // Search with Claude (only inside claude.ai; the public page links there)
   const ARTIFACT_URL = "https://claude.ai/artifact/UnxFytLcomZtK17iuAhc5b";
   let sample = null;
-  (async () => { try { sample = await window.claude?.use?.("sample"); } catch(e){ sample = null; } })();
+  const samplePromise = (async () => {
+    try { return (await window.claude?.use?.("sample")) || null; } catch(e){ return null; }
+  })();
+  samplePromise.then(s => { sample = s; });
+  // Waits for the connection instead of failing when the viewer clicks right after opening
+  async function getSample(){ return sample || (sample = await samplePromise); }
 
   // Live search: reads web pages through the Claude desktop app's built-in browser (host server)
   const BROWSER = "host:claude_browser";
@@ -809,20 +976,23 @@ details.group[open]>summary::before{content:"▾"}
     const eigene = selectedProviders().filter(p => p.custom).map(p => p.label);
     const quellen = selectedProviders().filter(p => p.ev && p.id !== "google").map(p => `${p.id} (${p.label})`);
 
+    saveSearch({ place: coords ? "Mein Standort" : place, coords, iso, isoBis, radius, wo, arten });
+
     $("resTitle").textContent = `${coords ? "Deine Umgebung" : place}, ${dateLabel}`;
     $("resNote").textContent = "";
     lastSearch = { place: coords ? "in meiner Nähe" : place, iso };
     renderPortals();
     list.replaceChildren(el("p","thinking","Claude sucht je Art drei konkrete Tipps … das dauert bis zu einer Minute."));
 
-    if (!sample) {
+    const go = $("go"); go.disabled = true;
+    if (!(await getSample())) {
       const msg = el("p","err","Die Suche mit Claude funktioniert nur in der Claude-Version des Kulturfinders: ");
       const a = el("a", null, "Kulturfinder in Claude öffnen ↗"); a.href = ARTIFACT_URL; a.target = "_blank"; a.rel = "noopener";
       msg.append(a, document.createTextNode(" Hier kannst du die Links unten nutzen."));
       list.replaceChildren(msg);
+      go.disabled = false;
       return;
     }
-    const go = $("go"); go.disabled = true;
 
     const ortText = coords
       ? `die Umgebung der Koordinaten ${coords.lat}, ${coords.lon} (bestimme selbst den nächstgelegenen Ort)`
